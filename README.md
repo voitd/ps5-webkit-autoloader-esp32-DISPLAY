@@ -25,14 +25,11 @@ Everything else is unchanged from the original. See Credits and License below.
 
 A compact HTTP/HTTPS host for the PS5 WebKit Autoloader, packaged as 4 MB flash images for ESP32-PICO, ESP32-S2, ESP32-S3 and ESP32-C3 boards. All targets use LittleFS and do not require PSRAM.
 
-The web content in `autoloader/` is based on a modified version of the [`ps5-webkit-autoloader`](https://github.com/itsPLK/ps5-webkit-autoloader) frontend. Its bundled [`slopkit`](https://github.com/itsPLK/slopkit), [`ps5-unified-autoloader`](https://github.com/owendswang/ps5-unified-autoloader/tree/feat/install-webkit-shortcut) components also contain project-specific modifications and therefore do not exactly match upstream.
+The web content in `autoloader/` is based on a modified version of [`ps5-webkit-autoloader`](https://github.com/itsPLK/ps5-webkit-autoloader) frontend. This project uses a modified build of [`ps5-unified-autoloader`](https://github.com/owendswang/ps5-unified-autoloader/tree/feat/install-webkit-shortcut).
 
 ## Firmware Version Supports
 
-- poops        7.00 - 12.00
-- relapse      7.00 - 13.60 (except 9.05 and 11.40)
-
-You could choose to use poops or relapse if your FW supports both methods while caching. It would use Poops by default if you don't choose.
+- relapse      3.00 - 13.60
 
 ## Flashing your ESP32 S3 Dongle
 
@@ -67,9 +64,13 @@ The normal firmware disconnects USB data after boot; this is expected.
 
 After a successful installation, the web content is cached on the PS5. On subsequent boots, launch **WebKit Autoloader** directly from the Media section.
 
-A network connection is still **REQUIRED** to complete the `Relapse` exploit process, as the exploit method relies on the PS5 having an active network interface and IP address. Internet access itself is not required. `Poops` method doesn't need that.
+A network connection is **NOT required** to complete the `Relapse` exploit process anymore since v0.9.0.
 
 If an attempt fails, follow the on-screen instruction to reboot and try again. If the console freezes, crashes, or powers off, turn it back on and retry. Use this project at your own risk.
+
+## Browser flasher
+
+Open the [PS5 / PS4 ESP32 Firmware Installer](https://owendswang.github.io/ps5-webkit-autoloader-esp32/) in a desktop browser with Web Serial support. Select your board and a PS5 or PS4 release, or choose a local `.bin` file. PS5 defaults to the latest release.
 
 ## Requirements
 
@@ -147,6 +148,8 @@ is not written to flash. Manifests remain uncompressed in LittleFS.
 - [itsPLK/ps5-unified-autoloader](https://github.com/itsPLK/ps5-unified-autoloader)
 - [jordyidk/slopkit](https://github.com/jordyidk/slopkit)
 - [ntfargo/Relapse-Exploit](https://github.com/ntfargo/Relapse-Exploit)
+- [ufm42/wobkot](https://github.com/ufm42/wobkot)
+- [ChaN/FatFs R0.16](https://elm-chan.org/fsw/ff/)
 
 Credit also belongs to all projects, researchers, and developers referenced by these upstream projects.
 

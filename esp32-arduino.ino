@@ -36,7 +36,7 @@
 #endif
 
 #ifndef APP_VERSION
-#define APP_VERSION "0.7.1-0"
+#define APP_VERSION "0.9.0-0"
 #endif
 
 #ifndef LCD_X_OFF
@@ -148,6 +148,24 @@ static void lcdShowInfo(const char *title, const String &ip,
 }
 #endif
 
+#ifdef S3_LCD
+#include "s3-lcd.h"
+#endif
+
+#ifdef S3_SD
+#include "s3-sd.h"
+#include <StreamString.h>
+#endif
+
+#if defined(S3_LCD) || defined(LED_PIN)
+#include <atomic>
+#include "esp_netif.h"
+#endif
+
+#ifdef LED_PIN
+#include "esp_timer.h"
+#endif
+
 #ifndef USB_DEBUG
 #define USB_DEBUG 0
 #endif
@@ -163,15 +181,6 @@ static void lcdShowInfo(const char *title, const String &ip,
 #if !USB_DEBUG && (CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32C3)
 #include "soc/soc.h"
 #include "soc/usb_serial_jtag_reg.h"
-#endif
-
-#ifdef LED_PIN
-#ifndef LED_ON_LEVEL
-#define LED_ON_LEVEL LOW
-#endif
-static const uint32_t LED_ACTIVITY_MS = 50;
-
-static uint32_t ledOffUntil = 0;
 #endif
 
 #if USB_DEBUG
@@ -305,19 +314,97 @@ static const char *NO_CACHE_VALUE =
 // Initialized before either server starts; stable for the entire boot.
 static char manifestVersion[17];
 
+#if defined(S3_LCD) || defined(LED_PIN)
+static std::atomic<esp_netif_t *> activityInterface{nullptr};
+#ifdef S3_LCD
+static std::atomic<uint32_t> lcdActivityPending{0};
+#endif
 #ifdef LED_PIN
-static void ledActivity()
+static std::atomic<uint32_t> ledActivityPending{0};
+#endif
+
+static void recordWifiActivity(esp_netif_t *netif, size_t len, esp_err_t result)
 {
-    digitalWrite(LED_PIN, LED_ON_LEVEL);
-    ledOffUntil = millis() + LED_ACTIVITY_MS;
+    if (result == ESP_OK && len > 0 && netif && netif == activityInterface.load(std::memory_order_relaxed)) {
+#ifdef S3_LCD
+        lcdActivityPending.store(1, std::memory_order_relaxed);
+#endif
+#ifdef LED_PIN
+        ledActivityPending.store(1, std::memory_order_relaxed);
+#endif
+    }
 }
 
-static void ledUpdate()
+// The bundled ESP-IDF Wi-Fi driver receives through the first function and lwIP
+// sends through the second. Keep buffer ownership and return values with ESP-IDF.
+extern "C" esp_err_t __real_esp_netif_receive(esp_netif_t *netif, void *buffer, size_t len, void *eb);
+extern "C" esp_err_t __wrap_esp_netif_receive(esp_netif_t *netif, void *buffer, size_t len, void *eb);
+extern "C" esp_err_t __real_esp_netif_transmit_wrap(esp_netif_t *netif, void *data, size_t len, void *netstackBuffer);
+extern "C" esp_err_t __wrap_esp_netif_transmit_wrap(esp_netif_t *netif, void *data, size_t len, void *netstackBuffer);
+
+extern "C" esp_err_t __wrap_esp_netif_receive(esp_netif_t *netif, void *buffer, size_t len, void *eb)
 {
-    if (ledOffUntil && (int32_t)(millis() - ledOffUntil) >= 0)
-    {
+    const esp_err_t result = __real_esp_netif_receive(netif, buffer, len, eb);
+    recordWifiActivity(netif, len, result);
+    return result;
+}
+
+extern "C" esp_err_t __wrap_esp_netif_transmit_wrap(esp_netif_t *netif, void *data, size_t len, void *netstackBuffer)
+{
+    const esp_err_t result = __real_esp_netif_transmit_wrap(netif, data, len, netstackBuffer);
+    recordWifiActivity(netif, len, result);
+    return result;
+}
+#endif
+
+#ifdef LED_PIN
+#ifndef LED_ON_LEVEL
+#define LED_ON_LEVEL LOW
+#endif
+
+static bool ledTimerRunning;
+
+static void ledTimerTick(void *)
+{
+    static constexpr uint32_t ON_MS = 50;
+    static constexpr uint32_t OFF_MS = 50;
+    static uint32_t changedAt;
+    static bool lit;
+    static bool pending;
+
+    pending |= ledActivityPending.exchange(0, std::memory_order_relaxed) != 0;
+    const uint32_t now = millis();
+    const uint32_t elapsed = now - changedAt;
+    if (lit && elapsed >= ON_MS) {
+        lit = false;
+        changedAt = now;
         digitalWrite(LED_PIN, !LED_ON_LEVEL);
-        ledOffUntil = 0;
+    } else if (!lit && pending && elapsed >= OFF_MS) {
+        lit = true;
+        pending = false;
+        changedAt = now;
+        digitalWrite(LED_PIN, LED_ON_LEVEL);
+    }
+}
+
+static void startLedTimer()
+{
+    esp_timer_create_args_t config = {};
+    config.callback = ledTimerTick;
+    config.dispatch_method = ESP_TIMER_TASK;
+    config.name = "wifi_activity_led";
+    config.skip_unhandled_events = true;
+    esp_timer_handle_t timer;
+    esp_err_t result = esp_timer_create(&config, &timer);
+    if (result == ESP_OK) {
+        result = esp_timer_start_periodic(timer, 10000);
+        if (result != ESP_OK) {
+            esp_timer_delete(timer);
+        }
+    }
+    ledTimerRunning = result == ESP_OK;
+    if (!ledTimerRunning) {
+        Serial.printf("LED timer failed: %s\n", esp_err_to_name(result));
     }
 }
 #endif
@@ -348,10 +435,6 @@ static void logHeap(const char *context)
 
 static void logHttpRequest()
 {
-#ifdef LED_PIN
-    ledActivity();
-#endif
-
     const char *method = webServer.method() == HTTP_GET ? "GET" :
                          webServer.method() == HTTP_POST ? "POST" : "OTHER";
 
@@ -419,7 +502,7 @@ static bool isRegularFile(File &file)
     return file && !file.isDirectory();
 }
 
-static String buildDynamicManifest(File &file)
+static String buildDynamicManifest(Stream &file)
 {
     // The signature must remain first; only version comments are replaced.
     String manifest = file.readStringUntil('\n');
@@ -441,9 +524,149 @@ static String buildDynamicManifest(File &file)
         manifest += '\n';
     }
 
-    Serial.printf("[MANIFEST] %s version=%s\n", file.name(), manifestVersion);
+    Serial.printf("[MANIFEST] version=%s\n", manifestVersion);
     return manifest;
 }
+
+#ifdef S3_SD
+static bool sdRequestPath(String &path)
+{
+    if (path.startsWith(PAYLOAD_MIRROR_PREFIX))
+        path = "/" + path.substring(strlen(PAYLOAD_MIRROR_PREFIX));
+    else if (path.startsWith(PAYLOAD_LOCAL_PREFIX))
+        path = "/" + path.substring(strlen(PAYLOAD_LOCAL_PREFIX));
+    else
+        return false;
+    return true;
+}
+
+static int openSdFile(String &path, s3Sd::File &file, bool &gzip)
+{
+    // Keep requests inside this card's root and reject alternate FAT drives.
+    if (path.indexOf(':') >= 0 || path.indexOf('\\') >= 0 ||
+        path.indexOf("/../") >= 0 || path.endsWith("/..") ||
+        path.indexOf("/./") >= 0 || path.endsWith("/."))
+        return 400;
+    if (path.endsWith("/"))
+        path += "index.html";
+    int status = 404;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (getMimeType(path) != "text/cache-manifest") {
+            status = s3Sd::open(path + ".gz", file);
+            if (status == 200) {
+                gzip = true;
+                return status;
+            }
+            if (status != 404)
+                return status;
+        }
+        status = s3Sd::open(path, file);
+        if (status != 404)
+            return status;
+        path += "/index.html";
+    }
+    return status;
+}
+
+static bool sdManifest(s3Sd::File &file, String &manifest)
+{
+    StreamString contents;
+    if (file.size > UINT32_MAX || !contents.reserve(size_t(file.size)))
+        return false;
+    char buffer[1024];
+    while (file.position < file.size) {
+        int length = s3Sd::read(file, buffer, sizeof(buffer));
+        if (length <= 0 || contents.write(reinterpret_cast<uint8_t *>(buffer), length) != size_t(length))
+            return false;
+    }
+    manifest = buildDynamicManifest(contents);
+    return true;
+}
+
+static esp_err_t serveSdHttps(httpd_req_t *req, String path)
+{
+    s3Sd::File file;
+    bool gzip = false;
+    int status = openSdFile(path, file, gzip);
+    char buffer[1024];
+    int length = status == 200 ? s3Sd::read(file, buffer, sizeof(buffer)) : -1;
+    if (status == 200 && length < 0)
+        status = 503;
+    setHttpsNoCacheHeaders(req);
+    if (status != 200) {
+        httpd_resp_set_status(req, status == 404 ? "404 Not Found" : status == 400 ? "400 Bad Request" : "503 Service Unavailable");
+        return httpd_resp_send(req, "SD file unavailable", HTTPD_RESP_USE_STRLEN);
+    }
+    if (getMimeType(path) == "text/cache-manifest") {
+        file.position = 0;
+        String manifest;
+        if (!sdManifest(file, manifest)) {
+            httpd_resp_set_status(req, "503 Service Unavailable");
+            return httpd_resp_send(req, "SD file changed or read failed", HTTPD_RESP_USE_STRLEN);
+        }
+        httpd_resp_set_type(req, "text/cache-manifest; charset=utf-8");
+        return httpd_resp_send(req, manifest.c_str(), manifest.length());
+    }
+    httpd_resp_set_type(req, getMimeType(path).c_str());
+    if (gzip)
+        httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+    while (length > 0) {
+        if (httpd_resp_send_chunk(req, buffer, length) != ESP_OK)
+            return ESP_FAIL;
+        length = s3Sd::read(file, buffer, sizeof(buffer));
+    }
+    // After headers have been sent, closing without a final chunk signals failure.
+    if (length < 0)
+        return ESP_FAIL;
+    return httpd_resp_send_chunk(req, nullptr, 0);
+}
+
+static void serveSdHttp(String path)
+{
+    s3Sd::File file;
+    bool gzip = false;
+    int status = openSdFile(path, file, gzip);
+    char buffer[1024];
+    int length = status == 200 ? s3Sd::read(file, buffer, sizeof(buffer)) : -1;
+    if (status == 200 && length < 0)
+        status = 503;
+    setHttpNoCacheHeaders();
+    if (status != 200) {
+        webServer.send(status, "text/plain", "SD file unavailable");
+        return;
+    }
+    if (getMimeType(path) == "text/cache-manifest") {
+        file.position = 0;
+        String manifest;
+        if (sdManifest(file, manifest))
+            webServer.send(200, "text/cache-manifest; charset=utf-8", manifest);
+        else
+            webServer.send(503, "text/plain", "SD file changed or read failed");
+        return;
+    }
+    if (gzip)
+        webServer.sendHeader("Content-Encoding", "gzip");
+    const bool chunked = file.size > SIZE_MAX;
+    webServer.setContentLength(chunked ? CONTENT_LENGTH_UNKNOWN : size_t(file.size));
+    webServer.send(200, getMimeType(path), "");
+    auto client = webServer.client();
+    while (length > 0) {
+        if (chunked) {
+            webServer.sendContent(buffer, length);
+            if (!client.connected())
+                return;
+        } else if (client.write(reinterpret_cast<uint8_t *>(buffer), length) != size_t(length)) {
+            client.stop();
+            return;
+        }
+        length = s3Sd::read(file, buffer, sizeof(buffer));
+    }
+    if (length < 0)
+        client.stop();
+    else if (chunked)
+        webServer.sendContent("", 0);
+}
+#endif
 
 esp_err_t httpsFileHandler(httpd_req_t *req)
 {
@@ -464,6 +687,11 @@ esp_err_t httpsFileHandler(httpd_req_t *req)
         Serial.printf("[HTTPS] UA: %s\n", buf);
 
     String path = normalizePath(req->uri);
+
+#ifdef S3_SD
+    if (sdRequestPath(path))
+        return serveSdHttps(req, path);
+#endif
 
     if (path.startsWith(PAYLOAD_MIRROR_PREFIX))
     {
@@ -885,6 +1113,13 @@ void httpFileHandler()
         return;
     }
 
+#ifdef S3_SD
+    if (sdRequestPath(path)) {
+        serveSdHttp(path);
+        return;
+    }
+#endif
+
     if (path.startsWith(PAYLOAD_MIRROR_PREFIX))
     {
         String originalPath = path;
@@ -1081,6 +1316,10 @@ void setup()
     lcdInit();
 #endif
 
+#ifdef LED_PIN
+    startLedTimer();
+#endif
+
     delay(1000);
 #if USB_DEBUG
     esp_log_set_vprintf(tlsDebugVprintf);
@@ -1101,7 +1340,16 @@ void setup()
     Serial.println();
     Serial.println("BOOT");
 
-    if (!LittleFS.begin(false, "/littlefs", 10, "littlefs")) {
+#ifdef S3_LCD
+    s3Lcd::begin(AP_SSID, AP_PASSWORD, "WebKit Autoloader", "v0.8.4-0");
+#endif
+
+#ifdef S3_SD
+    s3Sd::begin();
+#endif
+
+    const bool storageReady = LittleFS.begin(false, "/littlefs", 10, "littlefs");
+    if (!storageReady) {
         Serial.println("LittleFS mount failed");
     }
     else {
@@ -1116,6 +1364,10 @@ void setup()
 
     // esp_wifi_set_max_tx_power(78);
     WiFi.mode(WIFI_AP);
+
+#if defined(S3_LCD) || defined(LED_PIN)
+    activityInterface.store(esp_netif_get_handle_from_ifkey("WIFI_AP_DEF"), std::memory_order_relaxed);
+#endif
 
     bool configResult = WiFi.softAPConfig(
         AP_IP,
@@ -1139,6 +1391,9 @@ void setup()
     );
 
     if (!apResult) {
+#ifdef S3_LCD
+        s3Lcd::showNetwork("Wi-Fi failed");
+#endif
         while (true) {
             delay(1000);
         }
@@ -1192,7 +1447,20 @@ void setup()
 
     Serial.println("Starting HTTPS Server");
 
+#ifdef S3_LCD
+    const bool httpsReady = setupHttpsServer();
+    const char *warning = nullptr;
+    if (!storageReady) {
+        warning = "Storage unavailable";
+    } else if (!dnsResult) {
+        warning = "DNS unavailable";
+    } else if (!httpsReady) {
+        warning = "HTTPS unavailable";
+    }
+    s3Lcd::showNetwork(warning);
+#else
     setupHttpsServer();
+#endif
 
     Serial.println("READY");
 }
@@ -1205,10 +1473,15 @@ static uint8_t lcdLastClients = 255;   // force first refresh
 void loop()
 {
     dnsServer.processNextRequest();
-    webServer.handleClient();
-#ifdef LED_PIN
-    ledUpdate();
+#ifdef S3_LCD
+    s3Lcd::update(lcdActivityPending.exchange(0, std::memory_order_relaxed) != 0);
 #endif
+#ifdef LED_PIN
+    if (!ledTimerRunning) {
+        ledTimerTick(nullptr);
+    }
+#endif
+    webServer.handleClient();
 
 #ifdef LCD_DONGLE
     if ((int32_t)(millis() - lcdNextRefresh) >= 0)

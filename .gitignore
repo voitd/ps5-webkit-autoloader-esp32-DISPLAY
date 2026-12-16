@@ -15,3 +15,4 @@ __pycache__/
 !/autoloader/**/*.bin
 !/autoloader/**/*.elf
 replace_autoloader_elf.py
+/Dongle-S3-0.96

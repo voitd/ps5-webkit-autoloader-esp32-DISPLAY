@@ -1,1 +1,0 @@
-"use strict";export const DEFAULT_BINARIES={KEXP_BIN:"shared/kexp-v0.8-24cf6e5.bin",ELFLDR_ELF:"shared/elfldr-ps5-v0.27-b57d0e9.elf"};
